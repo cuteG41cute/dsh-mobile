@@ -12,7 +12,7 @@
 #   powershell -ExecutionPolicy Bypass -File allow-firewall.ps1 -Remove
 #
 # -Wan 说明：本机有公网 IPv6 时，手机在流量下可以直接连 http://[地址]:端口，速度等于局域网、
-# 不经过frp 服务商隧道。但那需要放行「任意远程地址」的入站；桥这一侧的闸门仍然是「接入口令 + 本机认证」
+# 不经过樱花隧道。但那需要放行「任意远程地址」的入站；桥这一侧的闸门仍然是「接入口令 + 本机认证」
 # （公网 IPv6 来源同样必须带口令，见 bridge.cjs 的 needsAccessToken）。
 [CmdletBinding()]
 param(

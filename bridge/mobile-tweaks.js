@@ -22,12 +22,21 @@
   var CHIP_RE = /^(时间戳|记忆库|备份)/;
   var userTouchedEditor = false;
 
-  /* ---------- 侧栏（抽屉） ---------- */
+  /* ---------- 侧栏（抽屉） ----------
+   * 0.3.0+ 产品自带 off-canvas 抽屉：默认隐藏（translateX(-100%) + inert + visibility:hidden），
+   * 从左侧滑入，自带遮罩点击收回，打开会话/全局面板时自动收回。本层只做：
+   * ① ☰ 按钮调用产品的收起按钮（[data-sidebar-toggle]）开合 —— 复用产品状态，不自己维护一份；
+   * ② 产品没有自带遮罩时才创建我们的兜底遮罩；
+   * ③ body.dshm-sidebar-open 类只用于隐藏插件药丸和隐藏 ☰（见 CSS）。 */
   function sidebarCol() { return document.querySelector('div[class*="_sidebarCol"]'); }
   function isDrawerOpen() { return document.body.classList.contains("dshm-sidebar-open"); }
   function sidebarToggleButton() {
     var col = sidebarCol();
     if (col) {
+      /* 优先稳定 data 属性（0.3.0+ 的 [data-sidebar-toggle]，不随哈希类名变化），
+       * 再退回类名子串（0.1.x/0.2.x 的 *_toggle）。 */
+      var byData = col.querySelector("[data-sidebar-toggle]");
+      if (byData) return byData;
       var byClass = col.querySelector('button[class*="_toggle"]');
       if (byClass) return byClass;
     }
@@ -48,7 +57,8 @@
     if (btn) btn.click();
   }
   /** 抽屉是否处于展开态：靠产品自己的折叠按钮标签判断（收起时它的 aria-label 是「收起侧边栏」）。
-   *  不能用侧栏实测宽度——收起态我们会把它 display:none，宽度恒为 0，会形成死锁。 */
+   *  不能用侧栏实测宽度——收起态下 0.3.0 把列 translateX 移出屏幕、旧版被我们 display:none，
+   *  实测宽度都不可靠，会形成死锁。 */
   function drawerExpanded() {
     var all = document.querySelectorAll("button[aria-label]");
     for (var i = 0; i < all.length; i++) {
@@ -85,16 +95,18 @@
   }
 
   function markSidebar() {
-    var col = sidebarCol();
     var open = drawerExpanded();
     if (open !== isDrawerOpen()) document.body.classList.toggle("dshm-sidebar-open", open);
+    /* 0.3.0+ 自带抽屉遮罩（[data-sidebar-mask]，常驻 DOM，展开时点击即收回）；
+     * 产品没有自带遮罩时（0.1.x/0.2.x）才创建我们自己的，避免两层遮罩叠影。 */
+    var hasNativeMask = !!document.querySelector("[data-sidebar-mask]");
     var scrim = document.getElementById("dshm-scrim");
-    if (open && !scrim) {
+    if (open && !hasNativeMask && !scrim) {
       scrim = document.createElement("div");
       scrim.id = "dshm-scrim";
       scrim.addEventListener("click", function (event) { event.stopPropagation(); closeDrawer(); });
       document.body.appendChild(scrim);
-    } else if (!open && scrim) {
+    } else if ((!open || hasNativeMask) && scrim) {
       scrim.remove();
     }
   }

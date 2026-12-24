@@ -8,27 +8,21 @@
  *  5) 三个插件开关收进「插件」药丸 → 竖排悬浮面板（fixed，不影响顶栏）。
  */
 @media (max-width: 720px) {
-  /* 1) 三栏网格是产品用内联 style 设的（56px minmax(0,1fr) 0px）：
-   *    把第一列轨道改成 0，内容就能占满整屏（此前用 display:none 会让网格整体左移、中间栏被塞进 56px）。 */
-  div[class*="_frame"] { grid-template-columns: 0px minmax(0px, 1fr) 0px !important; }
-  /* 显式钉住各自列：否则侧栏一旦脱离网格（fixed 抽屉），后面的列会整体前移、中间栏被挤没了 */
-  div[class*="_frame"] > div[class*="_sidebarCol"] { grid-column: 1 !important; }
-  div[class*="_frame"] > div[class*="_centerCol"] { grid-column: 2 !important; }
-  div[class*="_frame"] > div[class*="_rightbarCol"] { grid-column: 3 !important; }
+  /* 1) DSH ≥ 0.3.0 自带 off-canvas 抽屉（AppFrame：视口 <768px 时帧上有 data-sidebar-drawer）：
+   *    侧栏列脱离网格（position:absolute，translateX(-100%) 滑入滑出），产品自带打开按钮
+   *    （[data-sidebar-opener]，左上 12px）和自带遮罩（[data-sidebar-mask]，点击即收回），
+   *    打开会话时还会自动收回（selectPanel → narrowExpanded=false）。
+   *    所以注入层不再覆盖网格轨道 / 列钉扎 / 抽屉定位 —— 旧版那套 grid-template-columns:0…、
+   *    position:fixed、width:min(300px,78vw)、overflow-y:auto 与产品抽屉打架，会把抽屉内部布局弄坏。
+   *    只保留两件产品不做的事：
+   *    · 隐藏产品的 opener：入口统一用左上角 ☰，避免两个按钮叠在一起；
+   *    · 抽屉收起时给标题行左侧留 46px 给 ☰（产品自己的 clearance 只留 48-20=28px）。 */
+  [data-sidebar-opener] { display: none !important; }
   div[class*="_handle"] { display: none !important; }
-  body:not(.dshm-sidebar-open) div[class*="_sidebarCol"] { overflow: hidden !important; }
   body:not(.dshm-sidebar-open) div[class*="_titleRow"] { padding-left: 46px !important; }
 
-  /* 2) 抽屉：脱离网格、浮在内容之上（内容宽度不变，和官方 App 一样） */
-  body.dshm-sidebar-open div[class*="_sidebarCol"] {
-    position: fixed !important;
-    z-index: 40 !important;
-    top: 0; bottom: 0; left: 0;
-    width: min(300px, 78vw) !important;
-    max-width: 78vw !important;
-    overflow-y: auto !important;
-    box-shadow: 0 0 24px rgba(0, 0, 0, .55);
-  }
+  /* 2) 兜底遮罩：仅当产品没有自带 [data-sidebar-mask]（0.1.x/0.2.x）时才由 JS 创建 #dshm-scrim；
+   *    0.3.0 起产品遮罩接管，这条规则不会再被用到。 */
   #dshm-scrim {
     position: fixed;
     top: 0; right: 0; bottom: 0; left: 0;
@@ -36,30 +30,35 @@
     background: rgba(0, 0, 0, .45);
   }
 
-  /* 3) 设置面板：竖排 */
-  div[role="dialog"][aria-modal="true"] {
+  /* 3) 设置面板：竖排。
+   *    ⚠ 0.3.0 起侧栏抽屉本身就是 div[role="dialog"][aria-modal="true"]（aria-label「导航」、
+   *    data-shortcut-modal="sidebar"）。旧规则会把抽屉的四个区块（logoRow / newSessionRow /
+   *    scrollRegion / footArea）各拉成 flex:1 等高，元素之间出现大空隙、「新会话」跑到屏幕中部 ——
+   *    所以这里必须用 :not([data-shortcut-modal="sidebar"]) 把侧栏抽屉排除掉。 */
+  div[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"]) {
     flex-direction: column !important;
     width: calc(100vw - 12px) !important;
     max-width: calc(100vw - 12px) !important;
   }
-  div[role="dialog"][aria-modal="true"] > nav {
+  div[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"]) > nav {
     width: 100% !important;
     max-width: none !important;
     flex: 0 0 auto !important;
   }
-  div[role="dialog"][aria-modal="true"] > nav > div:last-child {
+  div[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"]) > nav > div:last-child {
     display: flex !important;
     flex-wrap: wrap !important;
     gap: 6px !important;
   }
-  div[role="dialog"][aria-modal="true"] > div {
+  div[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"]) > div {
     width: 100% !important;
     max-width: none !important;
     flex: 1 1 auto !important;
     overflow-y: auto !important;
   }
-  div[role="dialog"] * { min-width: 0 !important; }
-  div[role="dialog"] label, div[role="dialog"] span { overflow-wrap: normal !important; }
+  div[role="dialog"]:not([data-shortcut-modal="sidebar"]) * { min-width: 0 !important; }
+  div[role="dialog"]:not([data-shortcut-modal="sidebar"]) label,
+  div[role="dialog"]:not([data-shortcut-modal="sidebar"]) span { overflow-wrap: normal !important; }
 
   /* 4) 会话顶栏瘦身（把空间让给「打开右侧边栏」等按钮） */
   /* 4a) 会话标题（当前 crumb）：最多 4 个字，超出省略 */

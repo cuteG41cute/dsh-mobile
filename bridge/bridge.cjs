@@ -41,7 +41,24 @@ function argValue(flag) {
 // 手机走 IPv6 直接连本机，不必绕境外的 frp 节点（实测绕韩国单程就要 242ms）。
 const LISTEN_HOST = process.env.DSH_BRIDGE_HOST || argValue("--host") || "::";
 const LISTEN_PORT = Number(process.env.DSH_BRIDGE_PORT || argValue("--port") || 8099);
-const TARGET = new URL(process.env.DSH_BRIDGE_TARGET || argValue("--target") || "http://127.0.0.1:3080");
+/* ---- 上游选择：显式指定优先，否则在端口段里自动发现（一台电脑可能有多个 dsh 实例） ----
+ * 2026-11-13：harness 从 3080 搬到 3085（新 checkout），桥跟着断了 —— 端口不能写死。
+ * 规则：
+ *   ① DSH_BRIDGE_TARGET / --target 显式指定 → 永远用它，不扫描；
+ *   ② 否则扫 3080..3100：GET / 返回 401（dsh 认证页）或 200+__DSH_BOOT__ 才算 harness；
+ *   ③ 粘滞：记住上次好用的端口（存 device-settings.json），重启后先试它；
+ *   ④ 失效自动重扫：每 60 秒一次 + 转发报 ECONNREFUSED 时立即重扫并故障转移到别的实例。
+ * 换实例后来源栅栏名单是各实例自己的，所以必须清掉 trustedAuthority 重新探测。 */
+const TARGET_OVERRIDE = process.env.DSH_BRIDGE_TARGET || argValue("--target") || "";
+const DISCOVER_MIN = Number(process.env.DSH_BRIDGE_SCAN_FROM || 3080);
+const DISCOVER_MAX = Number(process.env.DSH_BRIDGE_SCAN_TO || 3100);
+let targetUrl = TARGET_OVERRIDE ? new URL(TARGET_OVERRIDE) : null;
+let upstreamPort = targetUrl ? Number(targetUrl.port || 80) : 0;
+const registryCache = { at: 0, ports: [] };   // 启动日志就会用到，必须先于 logLine 声明
+const registryListCache = { at: 0, list: null }; // 同上：登记表本体缓存（logLine → registryPorts → registryList）
+function target() {
+  return targetUrl || new URL("http://127.0.0.1:" + (upstreamPort || DISCOVER_MIN));
+}
 const COOKIE_DAYS = Number(process.env.DSH_BRIDGE_COOKIE_DAYS || 30); // 必须 <= 上游 cookieMaxAgeDays(默认 30)
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
 const CREDENTIALS = process.env.DSH_BRIDGE_CREDENTIALS || path.join(DSH_HOME, ".credentials.yaml");
@@ -72,7 +89,7 @@ process.on("unhandledRejection", function (reason) {
   logLine("unhandledRejection: " + (reason && reason.stack ? reason.stack : String(reason)));
 });
 process.on("exit", function (code) { logLine("exit code=" + code); });
-logLine("start pid=" + process.pid + " node=" + process.version + " → " + LISTEN_HOST + ":" + LISTEN_PORT + " ⇒ " + TARGET.origin);
+logLine("start pid=" + process.pid + " node=" + process.version + " → " + LISTEN_HOST + ":" + LISTEN_PORT + " ⇒ " + (TARGET_OVERRIDE || ("自动发现（dsh-manager 登记表" + (registryPorts().length ? " " + registryPorts().length + " 个端口" : "缺失，扫描兜底") + "）")));
 
 /* ============================== 外网（frp 内网穿透） ==============================
  * 手机在户外要连回来，就得把 8099 挂到公网。这里解决三件在隧道下才会暴露的问题：
@@ -173,8 +190,9 @@ function authorityCandidates() {
 function probeAuthorityTrusted(authority, done) {
   let finished = false;
   const finish = function (ok) { if (!finished) { finished = true; done(ok); } };
+  const t = target();
   const probe = http.request({
-    hostname: TARGET.hostname, port: TARGET.port,
+    hostname: t.hostname, port: t.port,
     path: "/api/remote.mux", method: "GET", headers: { host: authority },
   }, function (res) {
     res.resume();
@@ -197,6 +215,157 @@ function refreshTrustedAuthority() {
         trustedAuthority = authority;
         logLine("上游 authority → " + authority + "（harness 信任这个来源）");
       }
+    });
+  };
+  next();
+}
+
+/* ---------------- 上游端口的自动发现（多实例） ----------------
+ * 端口来源：dsh-manager 的实例登记表（%APPDATA%\dsh-manager\instances.json，
+ * 每条带 Port 字段）。登记表存在且非空 → 只探登记过的端口；
+ * 没装 dsh-manager / 登记为空 → 退回 3080-3100 端口段扫描兜底。
+ * 判据：GET / 返回 401（dsh 认证页）或 200 且正文含 __DSH_BOOT__。
+ * 只认 dsh，别的本地服务混在端口段里也不会被误选。 */
+/* dsh-manager 实例登记表（%APPDATA%\dsh-manager\instances.json）。5 秒缓存（状态在文件头）。 */
+function registryList() {
+  const now = Date.now();
+  if (now - registryListCache.at < 5000) return registryListCache.list;
+  registryListCache.at = now;
+  registryListCache.list = null;
+  try {
+    const file = path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "dsh-manager", "instances.json");
+    const list = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (Array.isArray(list)) registryListCache.list = list;
+  } catch (error) { /* 没装 dsh-manager / 文件坏了 → null */ }
+  return registryListCache.list;
+}
+/** 登记表里某端口对应的实例名（没有就空串）。日志里标出「桥连的是谁」。 */
+function registryLabel(port) {
+  const list = registryList();
+  if (list) for (const item of list) if (Number(item && (item.Port || item.port)) === port) return String(item.Label || item.label || "");
+  return "";
+}
+function registryPorts() {
+  const list = registryList();
+  const ports = [];
+  if (list) {
+    const seen = {};
+    for (const item of list) {
+      const port = Number(item && (item.Port || item.port));
+      if (port >= DISCOVER_MIN && port <= DISCOVER_MAX && !seen[port]) { seen[port] = 1; ports.push(port); }
+    }
+  }
+  return ports;
+}
+/* 本机专属配置（不进发布包）：{ "instance": "实例名" } —— 按名称直连，零探测。 */
+let LOCAL_PIN = null;
+try {
+  const localFile = path.join(__dirname, "bridge.local.json");
+  if (fs.existsSync(localFile)) {
+    const j = JSON.parse(fs.readFileSync(localFile, "utf8"));
+    if (j && (j.instance || j.Instance)) LOCAL_PIN = String(j.instance || j.Instance);
+  }
+} catch (error) { /* 配置坏了当没有 */ }
+const INSTANCE_LABEL = process.env.DSH_BRIDGE_INSTANCE || argValue("--instance") || LOCAL_PIN || "";
+/** 定位「我们的实例」：显式名称 > 桥所在目录属于某实例目录。命中返回登记表条目。 */
+function registryOwnEntry() {
+  const list = registryList();
+  if (!list) return null;
+  if (INSTANCE_LABEL) {
+    for (const item of list) if (String(item.Label || item.label || "") === INSTANCE_LABEL) return item;
+    return null;
+  }
+  const self = path.resolve(__dirname);
+  for (const item of list) {
+    const dir = path.resolve(String(item.Dir || item.dir || ""));
+    if (dir && (self === dir || self.indexOf(dir + path.sep) === 0)) return item;
+  }
+  return null;
+}
+let discovering = false;
+function probeDshPort(port, done) {
+  const req = http.request({
+    hostname: "127.0.0.1", port: port, path: "/", method: "GET",
+    headers: { host: "127.0.0.1:" + port, "accept-encoding": "identity" },
+  }, function (res) {
+    const status = res.statusCode || 0;
+    if (status === 401) { res.resume(); return done(true); }   // dsh 的未认证页
+    if (status !== 200) { res.resume(); return done(false); }
+    const chunks = [];
+    res.on("data", function (c) { chunks.push(c); if (chunks.length > 8) res.destroy(); });
+    res.on("end", function () {
+      const head = Buffer.concat(chunks).toString("utf8");
+      done(head.indexOf("__DSH_BOOT__") >= 0);
+    });
+    res.on("close", function () {
+      try { done(Buffer.concat(chunks).toString("utf8").indexOf("__DSH_BOOT__") >= 0); } catch (e) { /* done 只认一次 */ }
+    });
+  });
+  req.on("error", function () { done(false); });
+  req.setTimeout(1200, function () { req.destroy(); });
+  req.end();
+}
+function adoptUpstreamPort(port, reason) {
+  const changed = port !== upstreamPort;
+  upstreamPort = port;
+  targetUrl = new URL("http://127.0.0.1:" + port);
+  if (changed) {
+    const label = registryLabel(port);
+    logLine("上游 harness → 127.0.0.1:" + port + (label ? "（实例「" + label + "」）" : "") + "（" + reason + "）");
+    /* 来源栅栏名单是各实例自己的：换实例必须重探 authority */
+    trustedAuthority = "";
+    trustedAuthorityCheckedAt = 0;
+    refreshTrustedAuthority();
+  }
+  try {
+    if (typeof deviceStore === "object" && deviceStore && deviceStore.serverValues) {
+      deviceStore.serverValues.upstreamPort = port;
+      if (typeof saveDeviceStoreSoon === "function") saveDeviceStoreSoon();
+    }
+  } catch (error) { /* 持久化失败只影响下次启动的粘滞，不影响本次服务 */ }
+}
+function discoverUpstream(done) {
+  if (TARGET_OVERRIDE) { if (done) done(upstreamPort); return; }
+  if (discovering) { if (done) done(upstreamPort); return; }
+  discovering = true;
+  /* 定位式：显式实例名 / 桥在实例目录里 → 直接取登记端口，不探测 */
+  const own = registryOwnEntry();
+  if (own) {
+    const port = Number(own.Port || own.port);
+    if (port >= DISCOVER_MIN && port <= DISCOVER_MAX) {
+      discovering = false;
+      adoptUpstreamPort(port, "登记表定位");
+      if (done) done(port);
+      return;
+    }
+  }
+  const sticky = (typeof deviceStore === "object" && deviceStore && deviceStore.serverValues && Number(deviceStore.serverValues.upstreamPort)) || upstreamPort;
+  const ports = [];
+  if (sticky >= DISCOVER_MIN && sticky <= DISCOVER_MAX) ports.push(sticky);
+  const registered = registryPorts();
+  if (registered.length) {
+    /* dsh-manager 的实例登记表是权威来源：只探它登记过的端口，不盲扫 */
+    for (const p of registered) if (ports.indexOf(p) < 0) ports.push(p);
+  } else {
+    for (let p = DISCOVER_MIN; p <= DISCOVER_MAX; p++) if (ports.indexOf(p) < 0) ports.push(p);
+  }
+  let index = 0;
+  const next = function () {
+    if (index >= ports.length) {
+      discovering = false;
+      if (!upstreamPort) logLine("自动发现：端口段 " + DISCOVER_MIN + "-" + DISCOVER_MAX + " 里没有活的 dsh 实例");
+      if (done) done(0);
+      return;
+    }
+    const port = ports[index++];
+    probeDshPort(port, function (ok) {
+      if (ok) {
+        discovering = false;
+        adoptUpstreamPort(port, port === sticky ? "粘滞端口仍活着" : (sticky ? "原实例失效，故障转移" : "扫描发现"));
+        if (done) done(port);
+        return;
+      }
+      next();
     });
   };
   next();
@@ -1489,8 +1658,9 @@ function bridgeSelftest(callback) {
   try { cookie = mintCookie(qrHosts().length ? qrHosts()[0].address + ":" + LISTEN_PORT : "127.0.0.1:" + LISTEN_PORT); }
   catch (error) { report.note = "签发 cookie 失败"; return callback(report); }
   const done = function () { callback(report); };
+  const tSelf = target();
   const request = http.request({
-    hostname: TARGET.hostname, port: TARGET.port || 80, method: "GET", path: "/",
+    hostname: tSelf.hostname, port: tSelf.port || 80, method: "GET", path: "/",
     headers: { host: qrHosts().length ? qrHosts()[0].address + ":" + LISTEN_PORT : "127.0.0.1:" + LISTEN_PORT, cookie: cookie.name + "=" + cookie.value, "user-agent": "dsh-bridge-selftest", "accept-encoding": "identity" }
   }, function (upstream) {
     report.upstream = upstream.statusCode || 0;
@@ -1519,7 +1689,7 @@ function bridgeSelftest(callback) {
   request.end();
   // 顺带验证「按设备隔离设置」用的 describe 路径还在
   try {
-    const q = http.request({ hostname: TARGET.hostname, port: TARGET.port || 80, method: "GET", path: SETTINGS_DESCRIBE_PATH, headers: { host: qrHosts().length ? qrHosts()[0].address + ":" + LISTEN_PORT : "127.0.0.1:" + LISTEN_PORT, cookie: cookie.name + "=" + cookie.value, "user-agent": "dsh-bridge-selftest" } }, function (r) { report.describe = r.statusCode === 200; r.resume(); });
+    const q = http.request({ hostname: tSelf.hostname, port: tSelf.port || 80, method: "GET", path: SETTINGS_DESCRIBE_PATH, headers: { host: qrHosts().length ? qrHosts()[0].address + ":" + LISTEN_PORT : "127.0.0.1:" + LISTEN_PORT, cookie: cookie.name + "=" + cookie.value, "user-agent": "dsh-bridge-selftest" } }, function (r) { report.describe = r.statusCode === 200; r.resume(); });
     q.on("error", function () { /* 报告里保持 false */ });
     q.setTimeout(5000, function () { q.destroy(); });
     q.end();
@@ -1679,9 +1849,10 @@ function proxy(req, res, presetBody) {
   if (DEVICE_SETTINGS_ON && !presetBody && SETTINGS_WRITE_PATHS.has(pathname)) {
     return interceptSettingsWrite(req, res, device, authority, cookie);
   }
+  const tUp = target();
   const proxied = http.request({
-    hostname: TARGET.hostname,
-    port: TARGET.port || 80,
+    hostname: tUp.hostname,
+    port: tUp.port || 80,
     method: req.method,
     path: targetPath,
     headers: forwardHeaders(req.headers, upstream, cookie)
@@ -1825,8 +1996,13 @@ function proxy(req, res, presetBody) {
     upstream.pipe(res);
   });
   proxied.on("error", function (error) {
+    /* 上游断掉（实例被关/换端口）→ 立即重扫，下次请求就走新实例 */
+    if (error && (error.code === "ECONNREFUSED" || error.code === "ECONNRESET")) {
+      upstreamPort = 0; targetUrl = null;
+      discoverUpstream();
+    }
     if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
-    res.end("bridge: 上游 " + TARGET.origin + " 不可达（" + error.message + "）");
+    res.end("bridge: 上游 " + target().origin + " 不可达（" + error.message + "）");
   });
   if (presetBody) proxied.end(presetBody); else req.pipe(proxied);   // presetBody：写请求已缓冲（要么接管、要么原样转发）
   if (!QUIET) log(clientIp(req) + " " + req.method + " " + targetPath + " → " + authority);
@@ -2046,7 +2222,8 @@ server.on("upgrade", function (req, socket, head) {
   }
   let cookie;
   try { cookie = mintCookie(authority); } catch (error) { socket.destroy(); return; }
-  const upstream = net.connect(Number(TARGET.port || 80), TARGET.hostname, function () {
+  const tWs = target();
+  const upstream = net.connect(Number(tWs.port || 80), tWs.hostname, function () {
     const lines = [req.method + " " + req.url + " HTTP/1.1"];
     const headers = forwardUpgradeHeaders(req.headers, upstreamAuthority(req), cookie);
     for (const key of Object.keys(headers)) lines.push(key + ": " + headers[key]);
@@ -2054,7 +2231,10 @@ server.on("upgrade", function (req, socket, head) {
     if (head && head.length) upstream.write(head);
     socket.pipe(upstream).pipe(socket);
   });
-  upstream.on("error", function () { socket.destroy(); });
+  upstream.on("error", function (error) {
+    if (error && error.code === "ECONNREFUSED") { upstreamPort = 0; targetUrl = null; discoverUpstream(); }
+    socket.destroy();
+  });
   socket.on("error", function () { upstream.destroy(); });
 });
 // 口令轮换：懒检查已经覆盖了「有流量」的情况，这里保证长期没人访问时也会按期换。
@@ -2070,11 +2250,15 @@ server.on("error", function (error) {
 });
 server.listen(LISTEN_PORT, LISTEN_HOST, function () {
   logLine("listening on " + LISTEN_HOST + ":" + LISTEN_PORT + " (" + lanUrls().join(", ") + ")");
-  process.stdout.write("[bridge] 监听 http://" + LISTEN_HOST + ":" + LISTEN_PORT + "  →  " + TARGET.origin + "\n");
+  process.stdout.write("[bridge] 监听 http://" + LISTEN_HOST + ":" + LISTEN_PORT + "  →  " + target().origin + "\n");
   process.stdout.write("[bridge] 手机打开（同一 Wi-Fi）：\n");
   for (const url of lanUrls()) process.stdout.write("         " + url + "\n");
   process.stdout.write("[bridge] 安全提示：该端口等价于本机 shell 权限，勿暴露到公网。\n");
-  /* 先挑一个 harness 真正信任的上游地址，再每 60 秒复查一次（换网后不必重启 harness） */
-  refreshTrustedAuthority();
+  /* 先发现上游实例、再挑它真正信任的来源地址，均每 60 秒复查（实例增减 / 换网都不必重启桥） */
+  discoverUpstream(function (port) {
+    logLine("启动发现 → " + (port ? "127.0.0.1:" + port : "未找到 dsh 实例（转发会报 502，实例起来后 60 秒内自动接上）"));
+    refreshTrustedAuthority();
+  });
+  setInterval(function () { discoverUpstream(); }, 60000);
   setInterval(refreshTrustedAuthority, 60000);
 });
