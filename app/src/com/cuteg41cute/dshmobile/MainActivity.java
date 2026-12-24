@@ -1,11 +1,13 @@
 package com.cuteg41cute.dshmobile;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -69,6 +71,7 @@ public class MainActivity extends Activity {
     static final String DEFAULT_URL = "";
 
     private static final int REQ_FILE_CHOOSER = 1001;
+    private static final int REQ_RECORD_AUDIO = 1002;
     private static final long BACK_EXIT_INTERVAL_MS = 2000L;
     private static final long LONG_PRESS_MS = 600L;
     private static final float BALL_IDLE_ALPHA = 0.45f;
@@ -83,6 +86,7 @@ public class MainActivity extends Activity {
     private boolean ballPolling = false;
     private SharedPreferences prefs;
     private ValueCallback<Uri[]> pendingFileCallback;
+    private PermissionRequest pendingAudioRequest;
     private long lastBackPressedAt = 0L;
     private String serverUrl = DEFAULT_URL;
     /* 最近一次测量失败的原因（TLS / 超时 / DNS …）。悬浮球不再只显示一个看不出信息的 ——。 */
@@ -735,6 +739,26 @@ public class MainActivity extends Activity {
         pendingFileCallback = null;
     }
 
+    /* ------------------------------- 网页语音输入（麦克风） ------------------------------- */
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_RECORD_AUDIO) return;
+        PermissionRequest pending = pendingAudioRequest;
+        pendingAudioRequest = null;
+        boolean granted = permissions != null && permissions.length > 0
+                && Manifest.permission.RECORD_AUDIO.equals(permissions[0])
+                && grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            if (pending != null) pending.grant(pending.getResources());
+        } else {
+            if (pending != null) pending.deny();
+            Toast.makeText(this, "需要麦克风权限才能使用语音输入，请到系统设置中开启", Toast.LENGTH_LONG).show();
+        }
+    }
+
     /* ------------------------------- 返回键 ------------------------------- */
 
     @Override
@@ -889,7 +913,30 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPermissionRequest(final PermissionRequest request) {
-            request.grant(request.getResources());
+            String[] resources = request.getResources();
+            boolean wantsAudio = false;
+            if (resources != null) {
+                for (String resource : resources) {
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                        wantsAudio = true;
+                        break;
+                    }
+                }
+            }
+            if (!wantsAudio) {
+                request.grant(resources);
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                request.grant(resources);
+                return;
+            }
+            /* WebView 的 PermissionRequest 只能 grant 一次：不能先 grant 非音频子集，
+               否则这份请求的音频部分之后再也补不上。整份挂起，等 RECORD_AUDIO 的
+               运行时授权结果出来，再 grant 原来的完整 resources。 */
+            if (pendingAudioRequest != null) pendingAudioRequest.deny();
+            pendingAudioRequest = request;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
         }
 
         @Override
